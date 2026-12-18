@@ -4,8 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>池畔貞子・即時恐怖彈幕互動舞台</title>
-  <!-- 載入 QR Code 產生器（若離線也有備用圖示顯示） -->
-  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+  <!-- 載入本機 QR Code 產生器（零外部 CDN 依賴，離線與 GitHub Pages 皆可用） -->
+  <script src="./qrcode.js"></script>
   <style>
   
     :root {
@@ -422,6 +422,21 @@
       color: var(--text-main);
     }
 
+    .sync-status {
+      margin-top: 6px;
+      font-size: 11px;
+      color: #fde047;
+      line-height: 1.4;
+    }
+
+    .sync-status.online {
+      color: #86efac;
+    }
+
+    .sync-status.offline {
+      color: #fca5a5;
+    }
+
     .qr-card {
       position: absolute;
       top: 18px;
@@ -625,6 +640,15 @@
       box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
     }
 
+    .phone-badge-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
     .phone-badge {
       display: inline-block;
       font-size: 11px;
@@ -634,7 +658,19 @@
       border: 1px solid rgba(168, 28, 40, 0.5);
       padding: 4px 10px;
       border-radius: 999px;
-      margin-bottom: 12px;
+    }
+
+    .aud-sync-status {
+      font-size: 11px;
+      color: #fde047;
+    }
+
+    .aud-sync-status.online {
+      color: #86efac;
+    }
+
+    .aud-sync-status.offline {
+      color: #fca5a5;
     }
 
     .phone-card h1 {
@@ -776,6 +812,7 @@
       <div class="stage-stats">
         目前收到：<strong id="total-count">0</strong> 則｜排隊中：<strong id="queue-count">0</strong> 則
       </div>
+      <div class="sync-status" id="stage-sync-status">🟡 正在連接跨裝置即時伺服器⋯</div>
     </div>
 
     <aside class="qr-card" id="qr-card">
@@ -818,7 +855,10 @@
 
   <section id="audience-view">
     <div class="phone-card">
-      <span class="phone-badge">即時互動・觀眾端</span>
+      <div class="phone-badge-row">
+        <span class="phone-badge">即時互動・觀眾端</span>
+        <span class="aud-sync-status" id="aud-sync-status">🟡 連線中⋯</span>
+      </div>
       <h1>寫下你的怨念</h1>
       <p class="phone-subtitle">打完字按下送出後，請立刻抬頭看主舞台大池塘⋯</p>
 
@@ -851,12 +891,19 @@
       </div>
 
       <details class="deploy-tip">
-        <summary>怎麼讓不同手機掃 QR Code 即時連線？</summary>
-        <p>目前這個單一 HTML 檔已內建瀏覽器 <code>BroadcastChannel</code>，只要在同一台電腦開兩個分頁（一個主舞台、一個加 <code>#input</code>），送出就能即時連動。若要讓台下觀眾用自己的手機連線，將本頁免費放到 Vercel / GitHub Pages，再把 <code>sendMessage()</code> 改接 Firebase Realtime Database 即可。</p>
+        <summary>跨裝置即時連線說明</summary>
+        <p>本網頁已內建 <code>MQTT over WebSockets</code>（三台公開伺服器自動備援）與 <code>BroadcastChannel</code> 雙通道，台下觀眾用手機掃描主舞台 QR Code 送出文字，即可即時觸發主舞台水井與貞子演出。請確認上方顯示「🟢 已連線」後再送出。</p>
       </details>
     </div>
   </section>
 
+  <!-- 載入 MQTT.js 以支援手機與主舞台跨裝置即時連動 -->
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <script>
+    if (typeof mqtt === "undefined") {
+      document.write('<script src="https://cdn.jsdelivr.net/npm/mqtt/dist/mqtt.min.js"><\/script>');
+    }
+  </script>
   <script>
 
     const stageView = document.getElementById("stage-view");
@@ -894,24 +941,160 @@
     const audCharCount = document.getElementById("aud-char-count");
     const audSendBtn = document.getElementById("aud-send-btn");
     const audToast = document.getElementById("aud-toast");
-    let messageQueue = [];   
-    let isPlaying = false;    
-    let totalReceived = 0;    
-    let soundEnabled = true;  
-    let audioCtx = null;      
-    let stageChannel = null; 
+    const stageSyncStatus = document.getElementById("stage-sync-status");
+    const audSyncStatus = document.getElementById("aud-sync-status");
+
+    let messageQueue = [];
+    let isPlaying = false;
+    let totalReceived = 0;
+    let soundEnabled = true;
+    let audioCtx = null;
+    let stageChannel = null;
+    let audToastTimer = null;
+
+    // 跨裝置即時連線設定（MQTT over WebSockets + BroadcastChannel 雙通道）
+    const DEFAULT_DEPLOY_URL = "https://arielsawa22.github.io/sadako-stage/";
+    const MQTT_BROKERS = [
+      "wss://broker.emqx.io:8084/mqtt",
+      "wss://broker.hivemq.com:8884/mqtt",
+      "wss://test.mosquitto.org:8081/mqtt"
+    ];
+    const urlParams = new URLSearchParams(window.location.search);
+    const roomId = (urlParams.get("room") || "sadako-main").replace(/[^a-zA-Z0-9_-]/g, "") || "sadako-main";
+    const paramBroker = parseInt(urlParams.get("b"), 10);
+    let brokerIndex = Number.isInteger(paramBroker) && paramBroker >= 0 && paramBroker < MQTT_BROKERS.length ? paramBroker : 0;
+    const MQTT_TOPIC = "arielsawa22/sadako-stage/v1/room/" + roomId;
+    const clientId = "sadako_" + Math.random().toString(36).slice(2, 10);
+
+    let mqttClient = null;
+    let mqttConnected = false;
+    let pendingOutgoing = [];
+    const seenMessageIds = new Set();
+
+    function isAudienceViewActive() {
+      return window.location.hash === "#input";
+    }
+
+    function setSyncStatus(stageText, audText, mode) {
+      if (stageSyncStatus) {
+        stageSyncStatus.textContent = stageText;
+        stageSyncStatus.className = "sync-status" + (mode ? " " + mode : "");
+      }
+      if (audSyncStatus) {
+        audSyncStatus.textContent = audText;
+        audSyncStatus.className = "aud-sync-status" + (mode ? " " + mode : "");
+      }
+    }
+
+    function handleIncomingMessage(data) {
+      if (!data || typeof data.text !== "string" || !data.text.trim()) return;
+      if (data.id) {
+        if (seenMessageIds.has(data.id)) return;
+        seenMessageIds.add(data.id);
+        if (seenMessageIds.size > 200) {
+          const oldest = seenMessageIds.values().next().value;
+          seenMessageIds.delete(oldest);
+        }
+      }
+      if (isAudienceViewActive()) return;
+      enqueueMessage(data);
+    }
+
+    function flushPendingOutgoing() {
+      if (!mqttClient || !mqttConnected || pendingOutgoing.length === 0) return;
+      while (pendingOutgoing.length > 0) {
+        const msg = pendingOutgoing.shift();
+        try {
+          mqttClient.publish(MQTT_TOPIC, JSON.stringify(msg), { qos: 0 });
+        } catch (err) {
+          pendingOutgoing.unshift(msg);
+          break;
+        }
+      }
+    }
+
+    function initMqttConnection() {
+      if (typeof mqtt === "undefined") {
+        setSyncStatus("🔴 離線模式（僅限同電腦分頁）", "🔴 無法連線至伺服器", "offline");
+        return;
+      }
+
+      const brokerUrl = MQTT_BROKERS[brokerIndex];
+      setSyncStatus(
+        "🟡 正在連接跨裝置伺服器 (" + (brokerIndex + 1) + "/" + MQTT_BROKERS.length + ")⋯",
+        "🟡 連線中 (" + (brokerIndex + 1) + "/" + MQTT_BROKERS.length + ")⋯",
+        ""
+      );
+
+      const client = mqtt.connect(brokerUrl, {
+        clientId: clientId,
+        clean: true,
+        connectTimeout: 6000,
+        reconnectPeriod: 0
+      });
+      mqttClient = client;
+
+      let switched = false;
+      function failover() {
+        if (switched || client !== mqttClient) return;
+        switched = true;
+        mqttConnected = false;
+        try { client.end(true); } catch (e) {}
+        brokerIndex = (brokerIndex + 1) % MQTT_BROKERS.length;
+        setTimeout(initMqttConnection, 1500);
+      }
+
+      client.on("connect", function () {
+        if (client !== mqttClient) return;
+        mqttConnected = true;
+        client.subscribe(MQTT_TOPIC, function (err) {
+          if (err) {
+            failover();
+            return;
+          }
+          setSyncStatus(
+            "🟢 跨裝置即時連線就緒（手機掃碼即可互動）",
+            "🟢 已連線至主舞台",
+            "online"
+          );
+          renderQRCode();
+          flushPendingOutgoing();
+        });
+      });
+
+      client.on("message", function (topic, messageBuffer) {
+        if (client !== mqttClient) return;
+        try {
+          const data = JSON.parse(messageBuffer.toString());
+          handleIncomingMessage(data);
+        } catch (err) {
+        }
+      });
+
+      client.on("error", failover);
+      client.on("close", function () {
+        if (client !== mqttClient) return;
+        mqttConnected = false;
+        failover();
+      });
+    }
+
     try {
       if ("BroadcastChannel" in window) {
-        stageChannel = new BroadcastChannel("horror_danmaku_channel");
+        stageChannel = new BroadcastChannel("horror_danmaku_channel_" + roomId);
         stageChannel.onmessage = function (event) {
-          if (event.data && event.data.text) {
-            enqueueMessage(event.data);
-          }
+          handleIncomingMessage(event.data);
         };
       }
     } catch (err) {
       stageChannel = null;
     }
+
+    ["pointerdown", "keydown"].forEach(function (evtName) {
+      window.addEventListener(evtName, function () {
+        if (!isAudienceViewActive()) initAudio();
+      }, { passive: true });
+    });
     function initAudio() {
       if (!soundEnabled) return;
       try {
@@ -981,52 +1164,44 @@
       osc2.stop(now + 0.6);
     }
     function renderQRCode() {
-      const target = new URL(window.location.href);
-      target.search = "";
+      let baseHref = DEFAULT_DEPLOY_URL;
+      if (window.location.protocol !== "file:") {
+        baseHref = window.location.origin + window.location.pathname;
+      }
+
+      const target = new URL(baseHref);
+      if (roomId !== "sadako-main") {
+        target.searchParams.set("room", roomId);
+      }
+      if (brokerIndex > 0) {
+        target.searchParams.set("b", String(brokerIndex));
+      }
       target.hash = "input";
       const targetUrl = target.href;
+
       qrBox.innerHTML = "";
       qrBox.setAttribute("title", targetUrl);
 
-      if (window.location.protocol === "file:") {
-        qrBox.innerHTML = '<span style="color:#334;font-size:12px;line-height:1.5;padding:8px;text-align:center">請用本機伺服器或<br>網頁部署網址開啟</span>';
-        return;
-      }
-
-      if (typeof qrcode === "function") {
+      function drawWithGenerator() {
+        if (typeof qrcode !== "function") return false;
         try {
           const qr = qrcode(0, "M");
           qr.addData(targetUrl);
           qr.make();
-          qrBox.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
-          return;
+          qrBox.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 8, scalable: true });
+          return true;
         } catch (err) {
           qrBox.innerHTML = "";
+          return false;
         }
       }
 
-      if (typeof QRCode === "function") {
-        new QRCode(qrBox, {
-          text: targetUrl,
-          width: 124,
-          height: 124,
-          correctLevel: QRCode.CorrectLevel.M
-        });
-        return;
-      }
+      if (drawWithGenerator()) return;
 
       const fallbackScript = document.createElement("script");
-      fallbackScript.src = "https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js";
+      fallbackScript.src = "https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js";
       fallbackScript.onload = function () {
-        qrBox.innerHTML = "";
-        if (typeof QRCode === "function") {
-          new QRCode(qrBox, {
-            text: targetUrl,
-            width: 124,
-            height: 124,
-            correctLevel: QRCode.CorrectLevel.M
-          });
-        } else {
+        if (!drawWithGenerator()) {
           qrBox.textContent = "QR 載入失敗";
         }
       };
@@ -1188,15 +1363,34 @@
         playHorrorSequence(msg);
       }
     }
-    function sendAudienceMessage(name, text, style) {
+    function sendAudienceMessage(name, text, style, fromStageModal) {
       const cleanText = text.trim();
       if (!cleanText) return false;
 
+      const safeStyle = ["yellow", "talisman", "blood"].includes(style) ? style : "yellow";
       const payload = {
+        id: clientId + "_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+        senderId: clientId,
         name: name.trim() || "無名氏",
         text: cleanText,
-        style: style || "yellow"
+        style: safeStyle
       };
+
+      if (fromStageModal) {
+        seenMessageIds.add(payload.id);
+        enqueueMessage(payload);
+        return true;
+      }
+
+      if (mqttClient && mqttConnected) {
+        try {
+          mqttClient.publish(MQTT_TOPIC, JSON.stringify(payload), { qos: 0 });
+        } catch (err) {
+          pendingOutgoing.push(payload);
+        }
+      } else {
+        pendingOutgoing.push(payload);
+      }
 
       if (stageChannel) {
         try {
@@ -1205,7 +1399,6 @@
         }
       }
 
-      enqueueMessage(payload);
       return true;
     }
     function syncViewByHash() {
@@ -1236,7 +1429,7 @@
 
     quickSendBtn.addEventListener("click", function () {
       initAudio();
-      const ok = sendAudienceMessage(quickName.value, quickText.value, quickStyle.value);
+      const ok = sendAudienceMessage(quickName.value, quickText.value, quickStyle.value, true);
       if (ok) {
         quickText.value = "";
         quickModal.classList.remove("open");
@@ -1286,7 +1479,7 @@
     });
 
     audSendBtn.addEventListener("click", function () {
-      const ok = sendAudienceMessage(audName.value, audText.value, audStyle.value);
+      const ok = sendAudienceMessage(audName.value, audText.value, audStyle.value, false);
       if (!ok) {
         audText.focus();
         return;
@@ -1294,9 +1487,13 @@
 
       audText.value = "";
       audCharCount.textContent = "0 / 40";
+      audToast.textContent = mqttConnected
+        ? "已送出！請抬頭看主舞台，貞子正在爬出水井⋯"
+        : "已加入佇列，連上主舞台後會立即送出⋯";
       audToast.classList.add("show");
 
-      setTimeout(function () {
+      clearTimeout(audToastTimer);
+      audToastTimer = setTimeout(function () {
         audToast.classList.remove("show");
       }, 3200);
     });
@@ -1306,6 +1503,7 @@
     renderQRCode();
     syncViewByHash();
     updateHUD("");
+    initMqttConnection();
   </script>
 </body>
 </html>
