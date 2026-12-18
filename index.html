@@ -54,7 +54,6 @@
       z-index: 2;
     }
 
-    /* 緩慢飄動的冷霧層 */
     .fog-layer {
       position: absolute;
       left: -20%;
@@ -99,7 +98,6 @@
       transform: scale(0.2);
     }
 
-    /* 平常淡淡的池塘微紋 */
     .ripple-ring.idle {
       border-color: rgba(180, 215, 225, 0.16);
       animation: idleRipple 6.5s ease-out infinite;
@@ -146,13 +144,11 @@
       z-index: 6;
     }
 
-    /* 階段 1：水井浮出地面 */
     #stone-well.show {
       opacity: 1;
       transform: translate(-50%, -44%) scale(1);
     }
 
-    /* 貞子圖片 */
     #sadako {
       position: absolute;
       left: 50%;
@@ -254,9 +250,6 @@
       90% { transform: translate(5px, -4px); }
     }
 
-    /* =====================================================
-       4. 貼在螢幕上的便利貼（顯示觀眾文字 + 5 秒倒數）
-       ===================================================== */
     #notes-layer {
       position: absolute;
       inset: 0;
@@ -429,7 +422,6 @@
       color: var(--text-main);
     }
 
-    /* 右上角 QR Code 卡片 */
     .qr-card {
       position: absolute;
       top: 18px;
@@ -989,43 +981,59 @@
       osc2.stop(now + 0.6);
     }
     function renderQRCode() {
-      const targetUrl = window.location.href.split("#")[0] + "#input";
+      const target = new URL(window.location.href);
+      target.search = "";
+      target.hash = "input";
+      const targetUrl = target.href;
       qrBox.innerHTML = "";
+      qrBox.setAttribute("title", targetUrl);
+
+      if (window.location.protocol === "file:") {
+        qrBox.innerHTML = '<span style="color:#334;font-size:12px;line-height:1.5;padding:8px;text-align:center">請用本機伺服器或<br>網頁部署網址開啟</span>';
+        return;
+      }
 
       if (typeof qrcode === "function") {
         try {
           const qr = qrcode(0, "M");
           qr.addData(targetUrl);
           qr.make();
-          qrBox.innerHTML = qr.createSvgTag(4, 2);
+          qrBox.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
           return;
         } catch (err) {
-          // 繼續往下使用備用 SVG
+          qrBox.innerHTML = "";
         }
       }
 
-      // 離線備用幾何 QR 示意圖
-      qrBox.innerHTML = `
-        <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="QR Code">
-          <rect width="100" height="100" fill="#ffffff"/>
-          <rect x="8" y="8" width="26" height="26" fill="#111"/>
-          <rect x="13" y="13" width="16" height="16" fill="#fff"/>
-          <rect x="17" y="17" width="8" height="8" fill="#111"/>
-          <rect x="66" y="8" width="26" height="26" fill="#111"/>
-          <rect x="71" y="13" width="16" height="16" fill="#fff"/>
-          <rect x="75" y="17" width="8" height="8" fill="#111"/>
-          <rect x="8" y="66" width="26" height="26" fill="#111"/>
-          <rect x="13" y="71" width="16" height="16" fill="#fff"/>
-          <rect x="17" y="75" width="8" height="8" fill="#111"/>
-          <rect x="42" y="14" width="8" height="8" fill="#111"/>
-          <rect x="52" y="24" width="8" height="8" fill="#111"/>
-          <rect x="42" y="42" width="16" height="16" fill="#111"/>
-          <rect x="64" y="46" width="10" height="10" fill="#111"/>
-          <rect x="44" y="68" width="10" height="10" fill="#111"/>
-          <rect x="62" y="66" width="12" height="12" fill="#111"/>
-          <rect x="78" y="76" width="14" height="14" fill="#111"/>
-        </svg>
-      `;
+      if (typeof QRCode === "function") {
+        new QRCode(qrBox, {
+          text: targetUrl,
+          width: 124,
+          height: 124,
+          correctLevel: QRCode.CorrectLevel.M
+        });
+        return;
+      }
+
+      const fallbackScript = document.createElement("script");
+      fallbackScript.src = "https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js";
+      fallbackScript.onload = function () {
+        qrBox.innerHTML = "";
+        if (typeof QRCode === "function") {
+          new QRCode(qrBox, {
+            text: targetUrl,
+            width: 124,
+            height: 124,
+            correctLevel: QRCode.CorrectLevel.M
+          });
+        } else {
+          qrBox.textContent = "QR 載入失敗";
+        }
+      };
+      fallbackScript.onerror = function () {
+        qrBox.textContent = "QR 載入失敗";
+      };
+      document.head.appendChild(fallbackScript);
     }
     function updateHUD(phaseText) {
       totalCountEl.textContent = String(totalReceived);
@@ -1273,7 +1281,6 @@
       }
     });
 
-    // 觀眾端輸入字數即時更新
     audText.addEventListener("input", function () {
       audCharCount.textContent = audText.value.length + " / 40";
     });
@@ -1296,7 +1303,6 @@
 
     window.addEventListener("hashchange", syncViewByHash);
 
-    // 初始化
     renderQRCode();
     syncViewByHash();
     updateHUD("");
